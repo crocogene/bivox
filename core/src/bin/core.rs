@@ -520,7 +520,33 @@ fn worker_extra_args(args: &Args) -> Vec<String> {
     extra
 }
 
-/// pactl source list: (name, is_default), capped at 10
+/// Parse `pactl list short sources` into (name, is_default).
+///
+/// PipeWire creates a `.monitor` source for EVERY sink (i.e. for outputs) —
+/// they are recordable but are not microphones, and may be permanently silent
+/// (`auto_null.monitor`). Drop them BEFORE the 10-item cap so they cannot hide
+/// a real mic. Dedup + sort give a stable vector for change detection.
+/// A default that itself names a monitor marks no real source as default.
+fn parse_sources(out: &str, def: &str) -> Vec<(String, bool)> {
+    let def_ok = !def.is_empty() && !def.ends_with(".monitor");
+    let mut seen = std::collections::HashSet::new();
+    let mut v: Vec<(String, bool)> = out.lines().filter_map(|l| {
+        let mut it = l.split('\t');
+        let _idx = it.next()?;
+        let name = it.next()?;
+        if name.is_empty() || name.ends_with(".monitor") {
+            return None;
+        }
+        if !seen.insert(name.to_string()) {
+            return None;
+        }
+        Some((name.to_string(), def_ok && name == def))
+    }).take(10).collect();
+    v.sort();
+    v
+}
+
+/// pactl source list: real capture sources only, (name, is_default), capped at 10
 fn list_sources() -> Vec<(String, bool)> {
     let def = Command::new("pactl").args(["get-default-source"])
         .output().ok().and_then(|o| String::from_utf8(o.stdout).ok())
@@ -529,16 +555,31 @@ fn list_sources() -> Vec<(String, bool)> {
         Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
         Err(_) => return Vec::new(),
     };
-    out.lines().take(10).filter_map(|l| {
-        let mut it = l.split('\t');
-        let _idx = it.next()?;
-        let name = it.next()?;
-        Some((name.to_string(), name == def))
-    }).collect()
+    parse_sources(&out, &def)
 }
 
 fn set_default_source(name: &str) {
     let _ = Command::new("pactl").args(["set-default-source", name]).status();
+}
+
+/// Menu items for a source list; ✓ = default. Kept as a helper so boot and
+/// runtime refresh build items identically.
+fn input_menu_items(srcs: &[(String, bool)]) -> Vec<(MenuItem, String)> {
+    srcs.iter().map(|(name, is_def)| {
+        let it = MenuItem::new(
+            format!("{}{}", if *is_def { "✓ " } else { "  " }, name), true, None);
+        (it, name.clone())
+    }).collect()
+}
+
+fn append_input_items(sub: &Submenu, items: &[(MenuItem, String)]) {
+    if items.is_empty() {
+        sub.append(&MenuItem::new("(no sources — pactl unavailable)", false, None)).unwrap();
+    } else {
+        for (it, _) in items {
+            sub.append(it).unwrap();
+        }
+    }
 }
 
 // ------------------------------------------------------------------ daemon
@@ -578,7 +619,10 @@ struct Daemon {
     icon_key: ((u8, u8, u8), String),
     ready: bool,
     a11y: bool,
-    input_items: Vec<(tray_icon::menu::MenuId, String)>,
+    input_items: Vec<(MenuItem, String)>, // (item, source name) — handles allow in-place ✓ updates
+    input_sub: Submenu,                   // handle for runtime source refresh
+    sources: Vec<(String, bool)>,         // cached list for change detection
+    sources_next: Instant,                // earliest next pactl poll
     model_items: Vec<(MenuItem, String)>, // (item, slug)
     active: String,
     endpoint_ms: u64,
@@ -782,6 +826,43 @@ impl Daemon {
         }
         self.note(&format!("commit [{reason}]: {text}"));
         self.committed = Some((text, reason));
+    }
+
+    /// Refresh the 🎤 Input submenu from pactl at most every 4 s.
+    /// Called from tick() ONLY — event handlers fire every 15 ms and would
+    /// spawn `pactl` continuously. A mic plugged in after boot (or pactl
+    /// becoming available later) heals without a core restart.
+    fn poll_sources(&mut self) {
+        if Instant::now() < self.sources_next {
+            return;
+        }
+        self.sources_next = Instant::now() + Duration::from_secs(4);
+        let fresh = list_sources();
+        if fresh == self.sources {
+            return; // no change — keep all MenuIds stable
+        }
+        // Same names, different default: just move the ✓ in place, preserving
+        // MenuIds so a click queued from the old menu cannot be misrouted.
+        if fresh.iter().map(|(n, _)| n).eq(self.sources.iter().map(|(n, _)| n)) {
+            for ((it, name), (_, is_def)) in self.input_items.iter().zip(fresh.iter()) {
+                let mark = if *is_def { "✓ " } else { "  " };
+                let _ = it.set_text(format!("{mark}{name}"));
+            }
+            self.sources = fresh;
+            return;
+        }
+        // Name set changed: rebuild children in reverse with fresh MenuIds.
+        // Fresh IDs are essential — a click event queued against an old ID
+        // must never be applied to a different source.
+        for i in (0..self.input_sub.items().len()).rev() {
+            self.input_sub.remove_at(i);
+        }
+        self.input_items = input_menu_items(&fresh);
+        append_input_items(&self.input_sub, &self.input_items);
+        let old: Vec<&str> = self.sources.iter().map(|(n, _)| n.as_str()).collect();
+        let new: Vec<&str> = fresh.iter().map(|(n, _)| n.as_str()).collect();
+        self.note(&format!("input sources changed: {old:?} -> {new:?}"));
+        self.sources = fresh;
     }
 
     fn refresh_tray(&mut self) {
@@ -1024,11 +1105,22 @@ impl Daemon {
                         self.restart_pending = Some(Instant::now() + Duration::from_millis(600));
                     }
                 }
-            } else if self.input_items.iter().any(|(id, _)| id == me.id()) {
-                if let Some((_, name)) = self.input_items.iter().find(|(id, _)| id == me.id()) {
-                    let name = name.clone();
+            } else if self.input_items.iter().any(|(it, _)| it.id() == me.id()) {
+                if let Some(name) = self.input_items.iter()
+                    .find(|(it, _)| it.id() == me.id()).map(|(_, n)| n.clone())
+                {
                     self.note(&format!("input device -> {name}; restarting worker"));
                     set_default_source(&name);
+                    // immediate feedback: move the ✓ in place instead of
+                    // waiting for the next source poll
+                    for (it, n) in &self.input_items {
+                        let mark = if n == &name { "✓ " } else { "  " };
+                        let _ = it.set_text(format!("{mark}{n}"));
+                    }
+                    for (n, is_def) in &mut self.sources {
+                        *is_def = n.as_str() == name.as_str();
+                    }
+                    self.sources_next = Instant::now() + Duration::from_secs(4);
                     self.sup.kill();
                     self.st = St::WorkerDown;
                     self.restart_pending = Some(Instant::now() + Duration::from_millis(600));
@@ -1232,6 +1324,7 @@ impl Daemon {
                 self.note("worker slow-retry spawned");
             }
         }
+        self.poll_sources();
         self.refresh_tray();
     }
 
@@ -1325,20 +1418,13 @@ fn main() -> ExitCode {
         model_sub.append(&item).unwrap();
     }
     menu.append(&model_sub).unwrap();
-    // Input submenu: pactl sources, ✓ = default; click switches + restarts worker
+    // Input submenu: real capture sources only (monitors are outputs), ✓ = default;
+    // click switches + restarts worker. Refreshed from tick() every 4 s (D-002).
     let input_sub = Submenu::new("🎤 Input device", true);
-    let mut input_items: Vec<(tray_icon::menu::MenuId, String)> = Vec::new();
     let srcs = list_sources();
-    if srcs.is_empty() {
-        input_sub.append(&MenuItem::new("(no sources — pactl unavailable)", false, None)).unwrap();
-    } else {
-        for (name, is_def) in srcs {
-            let label = format!("{}{}", if is_def { "✓ " } else { "  " }, name);
-            let mi = MenuItem::new(label, true, None);
-            input_items.push((mi.id().clone(), name));
-            input_sub.append(&mi).unwrap();
-        }
-    }
+    println!("[core] input sources at boot ({}): {:?}", srcs.len(), srcs);
+    let input_items = input_menu_items(&srcs);
+    append_input_items(&input_sub, &input_items);
     menu.append(&input_sub).unwrap();
 
     // Silence timeout (VAD endpoint) submenu — live hot-switch + persisted
@@ -1420,6 +1506,9 @@ fn main() -> ExitCode {
         endpoint_items,
         inject_target: cur_tgt,
         inject_items,
+        input_sub,
+        sources: srcs,
+        sources_next: Instant::now() + Duration::from_secs(4),
         m_releases,
         icon_key: ((0, 0, 0), String::new()),
         ready: pre_ready,
@@ -1455,4 +1544,45 @@ fn main() -> ExitCode {
     }
     d.shutdown();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::parse_sources;
+
+    const SAMPLE: &str = concat!(
+        "64\talsa_output.usb.monitor\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n",
+        "65\talsa_input.usb.mic\tPipeWire\ts24le 1ch 48000Hz\tRUNNING\n",
+        "66\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n",
+        "67\talsa_input.pci.line\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n",
+    );
+
+    #[test]
+    fn monitors_are_dropped_and_default_marked() {
+        assert_eq!(parse_sources(SAMPLE, "alsa_input.usb.mic"), vec![
+            ("alsa_input.pci.line".into(), false),
+            ("alsa_input.usb.mic".into(), true),
+        ]);
+    }
+
+    #[test]
+    fn dedup_sort_and_monitor_default_marks_nothing() {
+        let raw = "1\tb\tX\tSUSPENDED\n2\ta\tX\tSUSPENDED\n3\ta\tX\tRUNNING\n\
+                   4\tauto_null.monitor\tX\tRUNNING\n";
+        assert_eq!(parse_sources(raw, "auto_null.monitor"), vec![
+            ("a".into(), false),
+            ("b".into(), false),
+        ]);
+    }
+
+    #[test]
+    fn cap_counts_real_sources_only() {
+        let raw: String = (0..12)
+            .map(|i| format!("{i}\tmonitor{i}.monitor\tX\tSUSPENDED\n"))
+            .chain((0..12).map(|i| format!("{}\tmic{i:02}\tX\tRUNNING\n", 100 + i)))
+            .collect();
+        let v = parse_sources(&raw, "mic00");
+        assert_eq!(v.len(), 10);
+        assert!(v.iter().all(|(n, _)| !n.ends_with(".monitor")));
+    }
 }
