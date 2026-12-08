@@ -142,6 +142,80 @@ impl Reader {
     }
 }
 
+/// P1: `pw-record` stdout is NOT always raw PCM. PipeWire >= 1.4 wraps s16
+/// samples in an AU container (`.snd` magic, big-endian header, s16 **BE`
+/// payload); older 1.x releases write raw s16 **LE** with no `--raw` flag.
+/// Detect from the first bytes of the stream and keep the command line the
+/// same so one binary works with both versions.
+///
+/// Read defensively: pipes legitimately return short reads and `Interrupted`.
+fn read_stream_prefix(r: &mut dyn Read, n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    let mut filled = 0;
+    while filled < n {
+        match r.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                // Let the main read loop report/handle a real source error;
+                // whatever we managed to read is still valid PCM/AU bytes.
+                eprintln!("[worker-rs] mic header read: {e}");
+                break;
+            }
+        }
+    }
+    buf.truncate(filled);
+    buf
+}
+
+#[derive(Debug)]
+enum MicFormat {
+    RawLe,
+    AuBe { data_off: usize },
+}
+
+/// Recognise the AU container used by newer `pw-record`. All header fields
+/// are big-endian: 4..8 = data offset, 12..16 = encoding (3 = linear s16).
+fn detect_mic_format(prefix: &[u8]) -> Result<MicFormat, String> {
+    if !prefix.starts_with(b".snd") {
+        return Ok(MicFormat::RawLe);
+    }
+    if prefix.len() < 24 {
+        return Err(format!("truncated AU header ({} bytes)", prefix.len()));
+    }
+    let off = u32::from_be_bytes(prefix[4..8].try_into().unwrap()) as usize;
+    let enc = u32::from_be_bytes(prefix[12..16].try_into().unwrap());
+    if enc != 3 {
+        return Err(format!(
+            "unsupported AU encoding {enc} (expected 3 = linear s16 BE)"
+        ));
+    }
+    if !(24..=4096).contains(&off) {
+        return Err(format!("invalid AU data offset {off}"));
+    }
+    Ok(MicFormat::AuBe { data_off: off })
+}
+
+/// Decode one mic chunk into f32 samples. `pending` carries a trailing odd
+/// byte across chunk boundaries (and prefix bytes ahead of the read loop),
+/// so the LE/BE word alignment never drifts.
+fn decode_s16(bytes: &[u8], au_be: bool, pcm: &mut Vec<f32>, pending: &mut Vec<u8>) {
+    let mut b = std::mem::take(pending);
+    b.extend_from_slice(bytes);
+    for pair in b.chunks_exact(2) {
+        let s = if au_be {
+            i16::from_be_bytes([pair[0], pair[1]])
+        } else {
+            i16::from_le_bytes([pair[0], pair[1]])
+        };
+        pcm.push(s as f32 / 32768.0);
+    }
+    if b.len() % 2 == 1 {
+        pending.push(b[b.len() - 1]);
+    }
+}
+
 /// returns (file positioned at data, sample bytes, is_float)
 fn open_wav(path: &str) -> std::io::Result<(std::fs::File, usize, bool)> {
     let mut f = std::fs::File::open(path)?;
@@ -292,6 +366,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Reader::Mic(Box::new(st))
     };
 
+    // P1: sniff the stream before the first decode. AU/BE (PipeWire >= 1.4)
+    // and raw/LE (older PipeWire) are indistinguishable by flags — only by
+    // the `.snd` prefix — so decide here, once, from the child's stdout.
+    let mut au_be = false;
+    let mut pending: Vec<u8> = Vec::new();
+    if let Reader::Mic(r) = &mut reader {
+        let mut prefix = read_stream_prefix(r.as_mut(), 24);
+        match detect_mic_format(&prefix) {
+            Ok(MicFormat::RawLe) => pending.append(&mut prefix),
+            Ok(MicFormat::AuBe { data_off }) => {
+                if data_off > prefix.len() {
+                    prefix.extend_from_slice(&read_stream_prefix(r.as_mut(), data_off - prefix.len()));
+                }
+                if prefix.len() < data_off {
+                    eprintln!("[worker-rs] truncated AU header before data offset {data_off}");
+                    std::process::exit(5);
+                }
+                pending.extend_from_slice(&prefix[data_off..]);
+                au_be = true;
+                eprintln!("[worker-rs] mic stream: AU container, s16 BE (data offset {data_off})");
+            }
+            Err(e) => {
+                eprintln!("[worker-rs] {e}");
+                std::process::exit(5);
+            }
+        }
+    }
+
     let mut sess: Option<(String, Stream)> = None;
     let mut vad_hist: Vec<f32> = Vec::new();
     let win_samples = (a.vad_win_s * 16000.0) as usize;
@@ -367,7 +469,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // P1: replay the sniffed prefix (and any odd carry byte) BEFORE the
+        // child read; mic still does at most one child read per iteration.
         let mut filled = 0;
+        if !pending.is_empty() {
+            let n = pending.len().min(raw_len);
+            raw[..n].copy_from_slice(&pending[..n]);
+            pending.drain(..n);
+            filled = n;
+        }
         while filled < raw_len {
             match reader.read(&mut raw[filled..]) {
                 Ok(0) => {
@@ -403,11 +513,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pcm.push(i16::from_le_bytes(raw[i * 2..i * 2 + 2].try_into().unwrap()) as f32 / 32768.0);
                 }
             }
-            Reader::Mic(_) => {
-                for i in 0..filled / 2 {
-                    pcm.push(i16::from_le_bytes(raw[i * 2..i * 2 + 2].try_into().unwrap()) as f32 / 32768.0);
-                }
-            }
+            Reader::Mic(_) => decode_s16(&raw[..filled], au_be, &mut pcm, &mut pending),
         }
 
         while pcm.len() >= packet {
@@ -547,4 +653,154 @@ fn rand32() -> u32 {
     (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() ^ 0x5f3759df)
         .wrapping_mul(2654435761)
         >> 8
+}
+
+#[cfg(test)]
+mod mic_format_tests {
+    use super::*;
+
+    #[test]
+    fn au_be_samples_decode_identically_to_raw_le() {
+        let samples: Vec<i16> = vec![0, 1, -1, 12345, -23456, 32767, -32768];
+        let be: Vec<u8> = samples.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let le: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+
+        // full synthetic AU stream: ".snd" header + BE samples
+        let mut stream = vec![0u8; 24];
+        stream[..4].copy_from_slice(b".snd");
+        stream[4..8].copy_from_slice(&24u32.to_be_bytes());
+        stream[12..16].copy_from_slice(&3u32.to_be_bytes());
+        stream.extend_from_slice(&be);
+        let off = match detect_mic_format(&stream[..24]).unwrap() {
+            MicFormat::AuBe { data_off } => data_off,
+            MicFormat::RawLe => panic!("AU header not detected"),
+        };
+
+        let mut au_pcm = Vec::new();
+        let mut pending = Vec::new();
+        // split the BE payload across an odd chunk boundary: the carry byte
+        // must survive so no word is misaligned
+        let cut = off + 5;
+        pending.extend_from_slice(&stream[off..cut]); // sniffed prefix replay
+        decode_s16(&stream[cut..], true, &mut au_pcm, &mut pending);
+        assert!(pending.is_empty(), "odd byte was not carried");
+
+        let mut raw_pcm = Vec::new();
+        let mut pending = Vec::new();
+        decode_s16(&le, false, &mut raw_pcm, &mut pending);
+        assert!(pending.is_empty());
+
+        assert_eq!(au_pcm, raw_pcm);
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        assert_eq!(au_pcm, expected);
+    }
+
+    #[test]
+    fn detect_snd_header_and_reject_bad_encodings() {
+        let mut h = vec![0u8; 24];
+        h[..4].copy_from_slice(b".snd");
+        h[4..8].copy_from_slice(&24u32.to_be_bytes());
+        h[12..16].copy_from_slice(&3u32.to_be_bytes());
+        assert!(matches!(detect_mic_format(&h),
+                         Ok(MicFormat::AuBe { data_off: 24 })));
+        assert!(matches!(detect_mic_format(&[0x7f, 0xff, 0x80]),
+                         Ok(MicFormat::RawLe)));
+        let mut bad = h.clone();
+        bad[12..16].copy_from_slice(&1u32.to_be_bytes());
+        assert!(detect_mic_format(&bad)
+            .unwrap_err()
+            .contains("unsupported AU encoding 1"));
+    }
+
+    #[test]
+    fn au_stream_decodes_through_the_full_mic_read_loop() {
+        // Mimic main(): read 24 bytes, replay pending into raw, at most one
+        // child read per iteration, decode with odd-byte carry.
+        let samples: Vec<i16> = (0..200).map(|i| (i * 37) as i16).collect();
+        let be: Vec<u8> = samples.iter().flat_map(|s| s.to_be_bytes()).collect();
+        let mut stream = vec![0u8; 24];
+        stream[..4].copy_from_slice(b".snd");
+        stream[4..8].copy_from_slice(&24u32.to_be_bytes());
+        stream[12..16].copy_from_slice(&3u32.to_be_bytes());
+        stream.extend_from_slice(&be);
+
+        struct Chunked {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for Chunked {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = b.len().min(7); // deliberately short reads
+                let n = n.min(self.data.len() - self.pos);
+                b[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut r = Chunked { data: stream, pos: 0 };
+        let mut prefix = read_stream_prefix(&mut r, 24);
+        let off = match detect_mic_format(&prefix).unwrap() {
+            MicFormat::AuBe { data_off } => data_off,
+            MicFormat::RawLe => panic!("AU header not detected"),
+        };
+        let mut pending = prefix.split_off(off); // header bytes discarded
+        let au_be = true;
+        let raw_len = 64;
+        let mut raw = vec![0u8; raw_len];
+        let mut pcm = Vec::new();
+        loop {
+            let mut filled = 0;
+            if !pending.is_empty() {
+                let n = pending.len().min(raw_len);
+                raw[..n].copy_from_slice(&pending[..n]);
+                pending.drain(..n);
+                filled = n;
+            }
+            while filled < raw_len {
+                match r.read(&mut raw[filled..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => filled += k,
+                }
+                break; // mic: one child read per iteration
+            }
+            if filled == 0 {
+                break;
+            }
+            decode_s16(&raw[..filled], au_be, &mut pcm, &mut pending);
+        }
+        let expected: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        assert_eq!(pcm, expected);
+    }
+
+    #[test]
+    fn read_stream_prefix_handles_short_reads_and_interrupts() {
+        struct Dribble {
+            data: Vec<u8>,
+            pos: usize,
+            flip: bool,
+        }
+        impl Read for Dribble {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if self.flip {
+                    self.flip = false;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.flip = true;
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                b[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let data: Vec<u8> = (0..30).map(|i| i as u8).collect();
+        let mut r = Dribble { data: data.clone(), pos: 0, flip: false };
+        assert_eq!(read_stream_prefix(&mut r, 24), data[..24]);
+        // the 6 unread bytes are still available to the main read loop
+        assert_eq!(read_stream_prefix(&mut r, 24), data[24..]);
+    }
 }
