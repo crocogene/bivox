@@ -221,7 +221,6 @@ impl CaptureEditor {
             .frame(
                 egui::Frame::new()
                     .fill(panel_fill)
-                    .corner_radius(18.0)
                     .inner_margin(18.0),
             )
             .show(ctx, |ui| {
@@ -450,7 +449,6 @@ impl CaptureViewer {
             .frame(
                 egui::Frame::new()
                     .fill(panel_fill)
-                    .corner_radius(18.0)
                     .inner_margin(18.0),
             )
             .show(ctx, |ui| {
