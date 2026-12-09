@@ -411,6 +411,37 @@ fn state_dir() -> PathBuf {
     PathBuf::from(base).join("bivox")
 }
 
+/// 🎯 Injection target — which capture window the next session opens.
+/// Saved next to the other UI choices (`active_model`, `endpoint_ms`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Editor, // --variant 1 (default): full capture editor
+    Paste,  // --variant 2: read-only viewer, copy + close on stop
+}
+
+impl Target {
+    fn label(self) -> &'static str {
+        match self {
+            Target::Editor => "Capture editor",
+            Target::Paste => "Capture window (with paste)",
+        }
+    }
+
+    fn state_name(self) -> &'static str {
+        match self {
+            Target::Editor => "editor",
+            Target::Paste => "paste",
+        }
+    }
+
+    fn from_state() -> Self {
+        match std::fs::read_to_string(state_dir().join("injection_target")) {
+            Ok(v) if v.trim() == "paste" => Target::Paste,
+            _ => Target::Editor,
+        }
+    }
+}
+
 fn active_endpoint_ms(args: &Args) -> u64 {
     if let Ok(v) = std::fs::read_to_string(state_dir().join("endpoint_ms")) {
         if let Ok(num) = v.trim().parse::<u64>() {
@@ -593,6 +624,8 @@ struct Daemon {
     active: String,
     endpoint_ms: u64,
     endpoint_items: Vec<(MenuItem, u64)>,
+    target: Target,                        // 🎯 Injection target (window variant)
+    target_items: Vec<(MenuItem, Target)>, // clickable ✓ entries in its submenu
     m_releases: MenuItem,
 }
 
@@ -634,9 +667,9 @@ impl Daemon {
             self.note(&format!("session start mode={m:?}{}",
                                if claim { " [claimed: plugin backend]" } else { "" }));
             if !claim {
-                // The capture editor is the only injection target: open it
-                // immediately on every unclaimed session (D-034/D-035).
-                self.note("capture editor is the target — opening");
+                // The selected capture window is the injection target: open
+                // it immediately on every unclaimed session (D-034/D-035).
+                self.note(&format!("{} target — opening", self.target.label()));
                 self.spawn_capture();
             }
         } else {
@@ -655,11 +688,18 @@ impl Daemon {
             self.note(&format!("capture window missing ({})", bin.display()));
             return;
         }
-        // --persistent: the pad keeps its text across sessions (D-027/D-034).
-        let args: Vec<String> = vec!["--persistent".into()];
+        // The editor keeps its draft across sessions (--persistent); the
+        // viewer is ephemeral and selected with --variant 2.
+        let (args, note) = match self.target {
+            Target::Editor => (vec!["--persistent".into()], "capture editor opened"),
+            Target::Paste => (
+                vec!["--variant".into(), "2".into()],
+                "capture window (with paste) opened",
+            ),
+        };
         self.cap_sup.start_cmd(&bin.to_string_lossy(), &args,
                                &self.runs_dir(), "capture");
-        self.note("capture editor opened (only injection target)");
+        self.note(note);
     }
 
     fn toggle(&mut self, m: Mode) {
@@ -1006,6 +1046,26 @@ impl Daemon {
                         }
                     }
                 }
+            } else if self.target_items.iter().any(|(it, _)| it.id() == me.id()) {
+                if let Some(t) = self.target_items.iter()
+                    .find(|(it, _)| it.id() == me.id()).map(|(_, t)| *t)
+                {
+                    if t != self.target {
+                        self.note(&format!("injection target -> {}", t.label()));
+                        let _ = std::fs::create_dir_all(state_dir());
+                        let _ = std::fs::write(
+                            state_dir().join("injection_target"), t.state_name());
+                        self.target = t;
+                        // relabel ✓ marks in place (Arc-backed items)
+                        for (it, kind) in &self.target_items {
+                            let mark = if *kind == t { "✓ " } else { "  " };
+                            let _ = it.set_text(format!("{mark}{}", kind.label()));
+                        }
+                        // Close the open window: tick() reaps it, so the next
+                        // session spawns the newly selected variant.
+                        self.cap_sup.kill();
+                    }
+                }
             } else if me.id() == self.m_releases.id() {
                 self.note("opening releases on GitHub");
                 let _ = Command::new("xdg-open")
@@ -1253,13 +1313,18 @@ fn main() -> ExitCode {
     }
     menu.append(&ep_sub).unwrap();
 
-    // Injection target: the capture editor is the only destination. Kept as
-    // a single disabled ✓ entry — an anchor for future point injectors
-    // (D-031/D-035), with nothing to choose today.
+    // Injection target: switch between the full capture editor (default)
+    // and the simplified paste window. Choice is saved in the state dir and
+    // decides which --variant bivox-capture is spawned with.
+    let cur_tgt = Target::from_state();
     let tgt_sub = Submenu::new("🎯  Injection target", true);
-    tgt_sub
-        .append(&MenuItem::new("✓ Capture editor (always)", false, None))
-        .unwrap();
+    let mut target_items: Vec<(MenuItem, Target)> = Vec::new();
+    for t in [Target::Editor, Target::Paste] {
+        let mark = if t == cur_tgt { "✓ " } else { "  " };
+        let it = MenuItem::new(format!("{mark}{}", t.label()), true, None);
+        target_items.push((it.clone(), t));
+        tgt_sub.append(&it).unwrap();
+    }
     menu.append(&tgt_sub).unwrap();
 
     // About submenu — version + releases link (no update check yet)
@@ -1312,6 +1377,8 @@ fn main() -> ExitCode {
         active,
         endpoint_ms: cur_ep,
         endpoint_items,
+        target: cur_tgt,
+        target_items,
         input_sub,
         sources: srcs,
         sources_next: Instant::now() + Duration::from_secs(4),

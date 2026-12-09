@@ -107,7 +107,9 @@ worker_backend = "rust"
 worker_binary = "{FAKE_WORKER}"
 ''')
 
-env = {**os.environ, "BIVOX_RUNTIME": str(RT)}
+# XDG_STATE_HOME isolated too: injection_target/endpoint_ms choices must not
+# leak from (or into) the real user's state dir.
+env = {**os.environ, "BIVOX_RUNTIME": str(RT), "XDG_STATE_HOME": str(RT)}
 
 
 def check(cond, label, extra=""):
@@ -201,6 +203,8 @@ try:
         argv = CAPTURE_ARGV.read_text() if CAPTURE_ARGV.exists() else ""
         check("--persistent" in argv, "capture opened with --persistent",
               argv.replace(str(RT), "RT"))
+        check("--variant" not in argv, "default target keeps editor variant (no --variant)",
+              argv.replace(str(RT), "RT"))
         st = json.loads(ctl("status").stdout).get("state", {})
         check(st.get("capture") == "open", "status reports capture:open",
               f"capture={st.get('capture')!r}")
@@ -282,6 +286,24 @@ try:
               "ctl config endpoint_ms forwards live to worker")
     finally:
         stop_core(core, worker)
+
+    # ------------------------------------------- 6) injection target -> viewer
+    reset_capture()
+    state_dir = RT / "bivox"
+    state_dir.mkdir(exist_ok=True)
+    (state_dir / "injection_target").write_text("paste")
+    core, worker = start_core()
+    try:
+        ctl("start")
+        opened = wait_for(CAPTURE_MARKER.exists)
+        check(opened, "paste target still opens a capture window")
+        argv = CAPTURE_ARGV.read_text() if CAPTURE_ARGV.exists() else ""
+        check("--variant 2" in argv and "--persistent" not in argv,
+              "paste target spawns capture with --variant 2",
+              argv.replace(str(RT), "RT"))
+    finally:
+        stop_core(core, worker)
+        (state_dir / "injection_target").unlink(missing_ok=True)
 finally:
     for u, was in pre_active.items():
         if was:

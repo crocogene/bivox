@@ -129,6 +129,61 @@ pub fn spawn_bus(ev_tx: Sender<InMsg>) -> BusHandle {
     BusHandle { tx, alive }
 }
 
+// ------------------------------------------------ capture bus (text-only client)
+
+/// Text-only bus events consumed by both capture window variants.
+/// Parsing uses `WMsg` above; the windows never send anything back.
+#[derive(Debug)]
+pub enum CaptureEv {
+    Up,                // bus reader attached
+    Partial(String),
+    Final(String),
+    BusGone,
+}
+
+/// Attach a capture window to the worker bus: retry briefly at startup to
+/// survive the connect race after worker restarts, then stream text events.
+/// EOF (worker restart/exit) or exhausted retries => `BusGone`, once.
+pub fn spawn_capture_bus(tx: Sender<CaptureEv>) {
+    thread::spawn(move || {
+        let path = runtime_dir("bus.sock");
+        for _ in 0..50 {
+            if let Ok(stream) = UnixStream::connect(&path) {
+                let _ = tx.send(CaptureEv::Up);
+                let mut rd = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match rd.read_line(&mut line) {
+                        Ok(0) | Err(_) => break, // worker restart / EOF
+                        Ok(_) => {
+                            if let Ok(m) = serde_json::from_str::<WMsg>(line.trim()) {
+                                match m {
+                                    WMsg::Partial { text, .. } => {
+                                        if tx.send(CaptureEv::Partial(text)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    WMsg::Final { text, .. } => {
+                                        if tx.send(CaptureEv::Final(text)).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ => {} // vad/status — not capture text
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(CaptureEv::BusGone);
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = tx.send(CaptureEv::BusGone);
+    });
+}
+
 // ------------------------------------------------------------- ctrl socket
 
 #[derive(Debug, Clone, Deserialize)]

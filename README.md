@@ -14,10 +14,10 @@ Speak a mixed sentence — BiVox writes both languages correctly. No cloud, no a
 ## How it works
 
 - **Push-to-talk** on **Right-Alt**. Default *auto* mode: press, speak, pause ~0.6 s — the session ends and the final text is committed. Hold the key down and it behaves like a walkie-talkie (*hold* mode).
-- **Capture editor is the only target.** Every session opens a semi-transparent window where your words stream in live. BiVox never types into other apps: review the text, press **Copy to clipboard** (or Enter when the field isn't focused), then paste with Ctrl+V where you want it. The draft accumulates across sessions, so you can continue a thought or prune duplicate attempts.
+- **Two capture windows, one injection target.** Every unclaimed session opens a semi-transparent window where your words stream in live; pick the window in 🎯 Injection target. **Capture editor** (default): review or edit the text, press **Copy to clipboard** (or Enter — it copies even inside the field), then paste with Ctrl+V where you want it; the draft accumulates across sessions. **Capture window (with paste)**: a bare read-only view — when recognition stops, the text is copied to the clipboard and the window closes at once, ready for Ctrl+V. BiVox never types into other apps.
 - **Tray colors** tell the state at a glance: 🔵 armed · 🟢 listening · 🟡 safe to release (auto mode, Telegram-style) · 🔴 error (tooltip + `doctor` name the exact cause).
-- **Tray menus:** 🎯 Injection target (Capture editor — the only target), 🧠 Model (switch installed model packs) and 🎤 Input (pick the microphone).
-- **Keyboard in the capture window:** Esc closes; Enter copies all and closes when the text field isn't focused; Ctrl+C and editing keys always belong to the field.
+- **Tray menus:** 🎯 Injection target (Capture editor or Capture window with paste), 🧠 Model (switch installed model packs) and 🎤 Input (pick the microphone).
+- **Keyboard in the capture editor:** Esc closes; Enter copies all and closes (also when the field is focused); Ctrl+C and editing keys belong to the field. The paste window has no keys, buttons or labels.
 
 <div align="center">
 <img src="images/screenshot.png" width="700" alt="BiVox capture window streaming dictation with Copy-to-clipboard button">
@@ -27,7 +27,8 @@ Speak a mixed sentence — BiVox writes both languages correctly. No cloud, no a
 
 | Destination | Reliability |
 | --- | --- |
-| BiVox capture editor | ✅ every session — the only injection target |
+| BiVox capture editor (default target) | ✅ every unclaimed session — review/edit, then copy |
+| BiVox capture window (with paste target) | ✅ read-only: copies on recognition stop and closes |
 | Any app (Text Editor, Chrome, Telegram, VS Code, Terminal) | via clipboard: copy from the editor, paste with Ctrl+V |
 
 BiVox makes no per-app promises and reads no application's accessibility tree — the review-and-copy workflow is the product. A plugin backend (e.g. the DSH composer plugin) can claim a session and insert text itself; in that case no capture window opens.
