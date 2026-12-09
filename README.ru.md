@@ -35,7 +35,7 @@ BiVox не даёт обещаний по конкретным приложен�
 
 ## Запуск из исходников
 
-Нужны **Ubuntu 24.04+ (amd64), GNOME на Wayland, PipeWire**, Rust (stable) и распакованный пакет моделей (`/usr/share/bivox/models.d/*.toml` или `BIVOX_MODELS_DIR`).
+Нужны **Ubuntu 24.04+ (amd64), GNOME на Wayland, PipeWire**, Rust (stable) и распакованный пакет моделей (`/usr/share/bivox/models.d/*.toml` или `BIVOX_MODELS_DIR`). Сессии X11 не поддерживаются.
 
 ```bash
 cd bivox

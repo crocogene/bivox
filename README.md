@@ -35,7 +35,7 @@ BiVox makes no per-app promises and reads no application's accessibility tree â€
 
 ## Running from source
 
-Requires **Ubuntu 24.04+ (amd64), GNOME on Wayland, PipeWire**, Rust (stable), and an unpacked model pack (`/usr/share/bivox/models.d/*.toml`, or point `BIVOX_MODELS_DIR` at one).
+Requires **Ubuntu 24.04+ (amd64), GNOME on Wayland, PipeWire**, Rust (stable), and an unpacked model pack (`/usr/share/bivox/models.d/*.toml`, or point `BIVOX_MODELS_DIR` at one). X11 sessions are not supported.
 
 ```bash
 cd bivox

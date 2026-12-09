@@ -128,28 +128,17 @@ impl<T: Variant> CaptureImpl<T> {
             self.status = "nothing to copy".into();
             return;
         }
-        // Wayland first, X11 fallback. wl-copy forks and retains ownership
-        // after our exit (required for paste to work later).
-        let res = Command::new("wl-copy")
+        // Wayland only: wl-copy forks and retains ownership after our exit
+        // (required for paste to work later). No X11/xclip fallback.
+        let ok = Command::new("wl-copy")
             .stdin(Stdio::piped())
             .spawn()
             .and_then(|mut c| {
                 c.stdin.as_mut().unwrap().write_all(text.as_bytes())?;
                 c.wait()
-            });
-        let ok = match res {
-            Ok(s) if s.success() => true,
-            _ => Command::new("xclip")
-                .args(["-selection", "clipboard", "-quiet"])
-                .stdin(Stdio::piped())
-                .spawn()
-                .and_then(|mut c| {
-                    c.stdin.as_mut().unwrap().write_all(text.as_bytes())?;
-                    c.wait()
-                })
-                .map(|s| s.success())
-                .unwrap_or(false),
-        };
+            })
+            .map(|s| s.success())
+            .unwrap_or(false);
         self.copied = ok;
         if ok {
             self.copied_at = Some(Instant::now());

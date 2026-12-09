@@ -29,7 +29,7 @@ path = "src/bin/capture.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }
-eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "default_fonts"] }
 egui = "0.31"
 
 [profile.release]
