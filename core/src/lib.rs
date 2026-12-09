@@ -143,8 +143,8 @@ pub struct CtrlReq {
     #[serde(default)]
     pub endpoint_ms: Option<u64>,
     /// D-031: a plugin backend (e.g. the DSH composer plugin) claims THIS
-    /// session — core drives the FSM/bus but suppresses the AT-SPI patcher
-    /// and the capture window, because the plugin inserts the text itself.
+    /// session — core drives the FSM/bus but suppresses the capture window,
+    /// because the plugin inserts the text itself.
     /// Session-scoped: cleared when the session ends, never a global latch.
     #[serde(default)]
     pub claim: Option<bool>,
@@ -241,7 +241,7 @@ impl Supervisor {
         }
     }
 
-    /// Spawn an arbitrary supervised command (patcher etc.) -> runs/<logname>.out
+    /// Spawn an arbitrary supervised command (worker/capture etc.) -> runs/<logname>.out
     pub fn start_cmd(&mut self, cmd: &str, args: &[String], runs: &std::path::Path, logname: &str) {
         std::fs::create_dir_all(runs).ok();
         let mut out = std::fs::OpenOptions::new()

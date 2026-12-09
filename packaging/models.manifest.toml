@@ -1,9 +1,0 @@
-# BiVox model manifest — discovered by bivox-core tray "Model" submenu.
-# One file per installed bivox-models-* package; core needs no dpkg.
-# Tracked in git so the release hash-gate catches manifest changes too.
-slug = "ru-en"
-name = "GigaAM-v4 RU/EN"
-pkg = "bivox-models-ru-en"
-dir = "/usr/share/bivox/models-ru-en"
-languages = "ru,en"
-streaming = true

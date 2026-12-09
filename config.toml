@@ -6,9 +6,6 @@ ptt_mode = "auto"           # "auto" | "hold"         (D-009)
 ptt_hotkey = "right-alt"    # documented; hotkey binary fixed to KEY_RIGHTALT (D-010)
 release_delay_ms = 1500     # yellow release-OK after this much speech (D-011)
 endpoint_ms = 600           # VAD silence -> asr.final
-autostart_patcher = "auto"  # "" (off) | "auto" (focused app) | "<app name>"
-patcher_python = "/usr/bin/python3"   # system python (has pyatspi)
-patcher_script = "/home/denis/projects/ai/deepseek-harness-workspace/bivox/tools/atspi_inject.py"  # dev: repo copy, not /usr
 worker_backend = "rust"       # M6.1+: ONNX rust worker (python worker removed)
 worker_binary = ""            # empty = <repo>/asr-rs/target/release/asr-worker
 

@@ -1,9 +1,9 @@
-//! bivox-capture — universal dictation fallback (D-026).
+//! bivox-capture — the dictation target (D-026/D-034/D-035).
 //!
-//! When the AT-SPI injector REFUSES to write (focused app has no editable
-//! a11y tree — GNOME Terminal, Electron without a11y, …), core spawns this
-//! small eframe window instead. It connects to the ASR bus as a second
-//! client and streams the live text into a big field. Two buttons:
+//! Core spawns this small eframe window at every unclaimed session start:
+//! the capture editor is the only injection target. It connects to the ASR
+//! bus as a second client and streams the live text into a big field.
+//! Two buttons:
 //!
 //!   * **Close** — dismiss (text lost; session already committed to bus log)
 //!   * **Copy to clipboard** — `wl-copy` the final text, then dismiss.

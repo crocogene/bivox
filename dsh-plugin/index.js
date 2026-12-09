@@ -6,7 +6,7 @@
  * NDJSON fan-out protocol bivox-capture speaks) and re-serves it to the
  * browser as Server-Sent Events on the DSH web origin; a POST endpoint
  * starts/stops a CLAIMED session through core.sock (claim=true tells
- * bivox-core to suppress the AT-SPI patcher and the capture window —
+ * bivox-core to suppress the capture window —
  * the browser half inserts the final text into the composer draft itself
  * through the host's own inputActions API).
  *
@@ -213,7 +213,7 @@ function sessionHandler(corePath, req, res) {
     }
     const request = { op }
     if (op === 'start') {
-      request.claim = true // D-031: the plugin inserts — no patcher, no capture
+      request.claim = true // D-031: the plugin inserts — no capture window
       if (msg.mode === 'auto' || msg.mode === 'hold') request.mode = msg.mode
     }
     ctl(corePath, request, (v) => {

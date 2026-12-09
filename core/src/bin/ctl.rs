@@ -8,32 +8,7 @@ use std::process::Command;
 
 fn doctor() {
     println!("== bivox doctor ==");
-    // 1) a11y gsetting (GNOME gates the AT-SPI bridge at app startup)
-    let g = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "toolkit-accessibility"])
-        .output();
-    let gv = g.ok().and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string()).unwrap_or_else(|| "?".into());
-    println!("toolkit-accessibility: {gv}{}", if gv != "true" {
-        "   <- MUST be true; restart bivox-core bivox-hotkey (core self-heals) and RESTART EDITORS"
-    } else { "" });
-    // 2) apps visible on the a11y bus
-    let probe = Command::new("/usr/bin/python3")
-        .args(["-c", "import pyatspi;d=pyatspi.Registry.getDesktop(0);print(', '.join(sorted({c.name for c in d})))"])
-        .output();
-    match probe {
-        Ok(o) if o.status.success() => {
-            let apps = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let n = apps.split(", ").count();
-            println!("a11y apps on bus: {n} — {apps}");
-            println!("  (injectable: GTK editors/apps — Text Editor, gedit,…;");
-            println!("   Electron — VS Code, Chrome, Telegram — best-effort only;");
-            println!("   GNOME Terminal refuses synthetic input by design.)");
-        }
-        Ok(o) => println!("a11y probe FAILED: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("?").trim()),
-        Err(e) => println!("a11y probe: cannot run /usr/bin/python3 ({e}) — python3-pyatspi installed?"),
-    }
-    // 3) processes
+    // 1) processes
     let mut core_down = false;
     for pat in ["bivox-core", "bivox-hotkey"] {
         let out = Command::new("pgrep").args(["-x", pat]).output();
@@ -62,13 +37,7 @@ fn doctor() {
         (_, true, _) => "worker (python dev) running",
         (false, false, _) => "NO WORKER RUNNING — core cannot transcribe",
     });
-    let out = Command::new("pgrep").args(["-af", "atspi_inject"]).output();
-    let line = out.ok().and_then(|o| String::from_utf8(o.stdout).ok())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.lines().next().unwrap_or("").chars().take(90).collect::<String>())
-        .unwrap_or_else(|| "NOT RUNNING (spawns on first session)".into());
-    println!("patcher: {line}");
-    // 4) model packs (BIVOX_MANIFEST_DIR honored for tests)
+    // 2) model packs (BIVOX_MANIFEST_DIR honored for tests)
     let mdir = std::env::var("BIVOX_MANIFEST_DIR")
         .unwrap_or_else(|_| "/usr/share/bivox/models.d".into());
     let rd = std::fs::read_dir(&mdir);
@@ -143,7 +112,7 @@ fn doctor() {
         }
         Err(_) => println!("model packs: {mdir} absent"),
     }
-    // 5) core status via socket if alive; v0.2.3+ status carries the
+    // 3) core status via socket if alive; v0.2.3+ status carries the
     // authoritative runs dir (where logs actually land) — trust it first
     let path = bivox::runtime_dir("core.sock");
     let mut status_runs: Option<std::path::PathBuf> = None;
@@ -167,7 +136,7 @@ fn doctor() {
     } else {
         println!("core status: unreachable ({} not running)", path.display());
     }
-    // 6) recent logs: status runs > runtime dir > dev candidates
+    // 4) recent logs: status runs > runtime dir > dev candidates
     let mut cands: Vec<std::path::PathBuf> = Vec::new();
     if let Some(r) = status_runs {
         cands.push(r);
@@ -178,12 +147,12 @@ fn doctor() {
     }
     let mut runs = bivox::runtime_dir("");
     for alt in cands {
-        if alt.join("worker.out").exists() || alt.join("patcher.out").exists() {
+        if alt.join("worker.out").exists() {
             runs = alt;
             break;
         }
     }
-    for name in ["patcher.out", "worker.out"] {
+    for name in ["worker.out"] {
         let p = runs.join(name);
         match std::fs::read_to_string(&p) {
             Ok(all) => {
@@ -204,7 +173,7 @@ fn doctor() {
             Err(_) => println!("log {name}: absent ({})", p.display()),
         }
     }
-    // 7) timestamped systemd truth (journal) — immune to stale append logs
+    // 5) timestamped systemd truth (journal) — immune to stale append logs
     for u in ["bivox-core", "bivox-hotkey"] {
         let out = Command::new("journalctl")
             .args(["--user", "-u", u, "--no-pager", "-n", "2", "-q"])
@@ -223,7 +192,7 @@ fn doctor() {
             _ => println!("journal {u}: unreadable"),
         }
     }
-    // 8) actionable fix when nothing is running
+    // 6) actionable fix when nothing is running
     if core_down {
         println!("\n\u{26a0} bivox-core is NOT running. Activate services in your session:");
         println!("    systemctl --user enable --now bivox-core bivox-hotkey");

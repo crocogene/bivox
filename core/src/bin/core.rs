@@ -131,11 +131,11 @@ fn detect_repo() -> String {
     // crash-looped because the /usr config-existence check hijacked the repo
     // to /usr/share/bivox — the derived worker path did not exist there.
     // dev: walk up from the exe to the checkout root (dir holding
-    // tools/atspi_inject.py) — depth-independent, unlike nth(N)
+    // tools/no_dev_paths_test.py) — depth-independent, unlike nth(N)
     if let Ok(exe) = std::env::current_exe() {
         if !exe.starts_with("/usr") {
             for anc in exe.ancestors().take(6) {
-                if anc.join("tools/atspi_inject.py").exists() {
+                if anc.join("tools/no_dev_paths_test.py").exists() {
                     return anc.to_string_lossy().to_string();
                 }
             }
@@ -424,16 +424,6 @@ fn active_endpoint_ms(args: &Args) -> u64 {
         args.config.u64_or("worker.endpoint_ms", 600))
 }
 
-fn active_inject_target() -> String {
-    if let Ok(v) = std::fs::read_to_string(state_dir().join("inject_target")) {
-        let t = v.trim().to_lowercase();
-        if t == "capture" || t == "auto" {
-            return t;
-        }
-    }
-    "auto".into()
-}
-
 fn active_slug(args: &Args, packs: &[ModelInfo]) -> String {
     if let Ok(v) = std::fs::read_to_string(state_dir().join("active_model")) {
         let v = v.trim().to_string();
@@ -447,27 +437,6 @@ fn active_slug(args: &Args, packs: &[ModelInfo]) -> String {
         }
     }
     packs.first().map(|m| m.slug.clone()).unwrap_or_default()
-}
-
-/// GNOME gates the AT-SPI bridge behind this gsetting at APP STARTUP; a clean
-/// Ubuntu ships it false → editors expose no a11y tree → injector finds
-/// nothing. Enable it best-effort at core boot (standard Orca approach).
-fn ensure_a11y() -> bool {
-    let get = Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "toolkit-accessibility"])
-        .output();
-    let cur = get.ok().and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string()).unwrap_or_default();
-    if cur == "true" {
-        return true;
-    }
-    let _ = Command::new("gsettings")
-        .args(["set", "org.gnome.desktop.interface", "toolkit-accessibility", "true"])
-        .status();
-    // apps launched BEFORE the flip stay invisible to AT-SPI — tell the user
-    // to restart them (or rely on the next login).
-    eprintln!("[core] toolkit-accessibility was '{cur}' → set true; restart open apps for a11y");
-    false
 }
 
 fn models_path(args: &Args) -> std::path::PathBuf {
@@ -607,9 +576,7 @@ struct Daemon {
     bus: BusHandle,
     snap: Arc<Mutex<serde_json::Value>>,
     sup: Supervisor,
-    patch_sup: Supervisor,
     cap_sup: Supervisor,
-    watch_sup: Supervisor,
     args: Args,
     tray: TrayIcon,
     m_auto: MenuItem,
@@ -618,7 +585,6 @@ struct Daemon {
     m_quit: MenuItem,
     icon_key: ((u8, u8, u8), String),
     ready: bool,
-    a11y: bool,
     input_items: Vec<(MenuItem, String)>, // (item, source name) — handles allow in-place ✓ updates
     input_sub: Submenu,                   // handle for runtime source refresh
     sources: Vec<(String, bool)>,         // cached list for change detection
@@ -627,8 +593,6 @@ struct Daemon {
     active: String,
     endpoint_ms: u64,
     endpoint_items: Vec<(MenuItem, u64)>,
-    inject_target: String,
-    inject_items: Vec<(MenuItem, String)>,
     m_releases: MenuItem,
 }
 
@@ -670,81 +634,16 @@ impl Daemon {
             self.note(&format!("session start mode={m:?}{}",
                                if claim { " [claimed: plugin backend]" } else { "" }));
             if !claim {
-                if self.inject_target == "capture" {
-                    // the pad IS the target: open it at once, skip the patcher
-                    self.note("capture-only mode — opening editor");
-                    self.spawn_capture();
-                } else {
-                    self.spawn_patcher();
-                    if self.focus_not_injectable() {
-                        self.note("focus hint: not injectable — capture pre-opened");
-                        self.spawn_capture();
-                    }
-                }
+                // The capture editor is the only injection target: open it
+                // immediately on every unclaimed session (D-034/D-035).
+                self.note("capture editor is the target — opening");
+                self.spawn_capture();
             }
         } else {
             self.st = St::WorkerDown;
             self.note("cannot start: worker bus down");
         }
         self.refresh_tray();
-    }
-
-    /// config core.autostart_patcher: "" = off | "auto" | "<app name substring>"
-    fn injector_script(&self) -> String {
-        let script = self.args.config.str_or("core.patcher_script", "");
-        if !script.is_empty() {
-            script
-        } else if std::path::Path::new("/usr/share/bivox/atspi_inject.py").exists() {
-            "/usr/share/bivox/atspi_inject.py".to_string()
-        } else {
-            format!("{}/tools/atspi_inject.py", self.args.repo)
-        }
-    }
-
-    /// Persistent focus-event logger: on GNOME 50 stacks STATE_FOCUSED is
-    /// never exposed, so resolution relies on focus EVENTS captured live.
-    /// Started at boot when autostart_patcher is on; respawned if it dies.
-    fn start_watcher(&mut self) {
-        if self.args.config.str_or("core.autostart_patcher", "").is_empty() {
-            return;
-        }
-        if self.watch_sup.child.is_some() || self.watch_sup.failed {
-            return;
-        }
-        let py = self.args.config.str_or("core.patcher_python", "/usr/bin/python3");
-        let args = vec![self.injector_script(), "--watch".into()];
-        self.watch_sup.start_cmd(&py, &args, &self.runs_dir(), "watcher");
-        self.note("focus watcher spawned");
-    }
-
-    /// D-029: the persistent focus watcher caches per-app injectability
-    /// (edit_cache). If the CURRENT focus is a known non-injectable app,
-    /// open the capture window at session start — the user sees it within
-    /// ~0.5 s instead of waiting for the patcher to refuse after the first
-    /// partial (~2-3 s). The patcher still runs; if it injects anyway
-    /// (stale cache), its exit 0 closes this window — racing is safe.
-    fn focus_not_injectable(&self) -> bool {
-        let path = runtime_dir("focus.json");
-        let Ok(raw) = std::fs::read_to_string(&path) else { return false };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
-        let Some(la) = v.get("last_any").filter(|e| !e.is_null()) else { return false };
-        // freshness: same 90 s window the injector uses
-        let fresh = la.get("ts").and_then(|x| x.as_f64())
-            .map(|ts| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                now - ts < 90.0
-            })
-            .unwrap_or(false);
-        if !fresh {
-            return false;
-        }
-        match la.get("app").and_then(|a| a.as_str()) {
-            Some(app) => v.get("edit_cache").and_then(|c| c.get(app))
-                .and_then(|b| b.as_bool()) == Some(false),
-            None => false,
-        }
     }
 
     fn spawn_capture(&mut self) {
@@ -756,43 +655,11 @@ impl Daemon {
             self.note(&format!("capture window missing ({})", bin.display()));
             return;
         }
-        let args: Vec<String> = if self.inject_target == "capture" {
-            vec!["--persistent".into()]
-        } else {
-            vec![]
-        };
+        // --persistent: the pad keeps its text across sessions (D-027/D-034).
+        let args: Vec<String> = vec!["--persistent".into()];
         self.cap_sup.start_cmd(&bin.to_string_lossy(), &args,
                                &self.runs_dir(), "capture");
-        self.note("capture window spawned (fallback, D-026)");
-    }
-
-    fn spawn_patcher(&mut self) {
-        // "Capture editor (always)": never touch the focused app — the pad is
-        // the destination. Suppressed at the single spawn point so every
-        // adopt/session path honors it.
-        if self.inject_target == "capture" {
-            return;
-        }
-        let mode = self.args.config.str_or("core.autostart_patcher", "");
-        if mode.is_empty() || self.patch_sup.child.is_some() {
-            return;
-        }
-        // fresh focus resolution each session
-        self.patch_sup.kill();
-        let py = self.args.config.str_or("core.patcher_python", "/usr/bin/python3");
-        let wait = if mode == "auto" { "3" } else { "6" };
-        let script = self.injector_script();
-        let args: Vec<String> = vec![
-            script,
-            "--app".into(),
-            mode.clone(),
-            "--wait-sec".into(),
-            wait.into(),
-            "--log".into(),
-            self.runs_dir().join("patches.jsonl").to_string_lossy().to_string(),
-        ];
-        self.patch_sup.start_cmd(&py, &args, &self.runs_dir(), "patcher");
-        self.note(&format!("patcher spawned (app={mode})"));
+        self.note("capture editor opened (only injection target)");
     }
 
     fn toggle(&mut self, m: Mode) {
@@ -903,13 +770,9 @@ impl Daemon {
             "release_ok": self.release_ok,
             "bus_alive": self.bus.alive.load(Relaxed),
             "worker_restarts": self.sup.restarts,
-            "patcher": if self.patch_sup.child.is_some() { "running" } else { "stopped" },
-            "watcher": if self.watch_sup.child.is_some() { "running" } else { "stopped" },
             "capture": if self.cap_sup.child.is_some() { "open" } else { "closed" },
             "claimed": self.claimed,
             "endpoint_ms": self.endpoint_ms,
-            "inject_target": self.inject_target,
-            "a11y_bridge": if self.a11y { "healthy" } else { "healed-at-boot" },
             "runs": self.runs_dir().to_string_lossy().to_string(),
             "models_path": models_path(&self.args).to_string_lossy().to_string(),
             "slow_retry": self.slow_retry_at.is_some(),
@@ -942,7 +805,9 @@ impl Daemon {
                 // `listening` status (fast rust worker can beat our connect)
                 if !self.st.active() && self.st != St::WorkerDown && self.st != St::Ended {
                     self.note("adopting worker-initiated session (partial)");
-                    self.spawn_patcher();
+                    if !self.claimed {
+                        self.spawn_capture();
+                    }
                 }
                 if self.st == St::Listening {
                     self.st = St::Speaking;
@@ -982,13 +847,13 @@ impl Daemon {
             InMsg::W(WMsg::Status { state, source }) => {
                 self.note(&format!("worker status: {state:?} src={source:?}"));
                 // worker-initiated session (e.g. --auto-ctl): adopt FSM so
-                // patcher autostart + tray colors work without core.start()
+                // capture + tray colors work without core.start()
                 if state.as_deref() == Some("listening") && !self.st.active() {
                     self.st = St::Listening;
                     self.speech_at = None;
                     self.release_ok = false;
                     if !self.claimed {
-                        self.spawn_patcher();
+                        self.spawn_capture();
                     }
                     self.refresh_tray();
                 }
@@ -1141,26 +1006,6 @@ impl Daemon {
                         }
                     }
                 }
-            } else if self.inject_items.iter().any(|(it, _)| it.id() == me.id()) {
-                if let Some(tgt) = self.inject_items.iter()
-                    .find(|(it, _)| it.id() == me.id()).map(|(_, t)| t.clone())
-                {
-                    if tgt != self.inject_target {
-                        self.inject_target = tgt.clone();
-                        let _ = std::fs::create_dir_all(state_dir());
-                        let _ = std::fs::write(state_dir().join("inject_target"), &tgt);
-                        self.note(&format!("injection target -> {tgt} (saved)"));
-                        for (it, t) in &self.inject_items {
-                            let mark = if t == &tgt { "✓ " } else { "  " };
-                            let label = if t == "auto" {
-                                "Focused app (auto fallback)"
-                            } else {
-                                "Capture editor (always)"
-                            };
-                            let _ = it.set_text(format!("{mark}{label}"));
-                        }
-                    }
-                }
             } else if me.id() == self.m_releases.id() {
                 self.note("opening releases on GitHub");
                 let _ = Command::new("xdg-open")
@@ -1239,37 +1084,8 @@ impl Daemon {
                 self.refresh_tray();
             }
         }
-        // patcher exits on asr.final by itself; exit 5 = DECISIVE refusal
-        // (D-026): the focused app has no editable a11y tree — open the
-        // universal capture window so the dictation is never lost
-        if let Some(code) = self.patch_sup.poll_death() {
-            match code {
-                // 5 = decisive refusal; 3 = app unresolvable (watcher dead,
-                // ambiguous focus); 4 = app has no EditableText. All three
-                // mean "nowhere to inject" — the fallback pad keeps the
-                // dictation (v0.2.26: nuc ran into 3 with a hung watcher)
-                Some(3) | Some(4) | Some(5) => {
-                    self.note(&format!("injector exit {code:?} — opening capture window"));
-                    self.spawn_capture();
-                }
-                Some(0) => {
-                    // injection succeeded this session — the fallback window
-                    // is no longer the story; close it (user is back in an
-                    // injectable app)
-                    if self.cap_sup.child.is_some() {
-                        self.note("injection OK — closing capture window");
-                        self.cap_sup.kill();
-                    }
-                }
-                _ => {}
-            }
-        }
-        // reap closed capture so the NEXT refusal can re-open it
+        // reap a closed capture window so the next session can re-open it
         let _ = self.cap_sup.poll_death();
-        if self.watch_sup.poll_death().is_some() {
-            self.note("watcher died — respawning");
-            self.start_watcher();
-        }
         // ended -> idle
         if self.st == St::Ended
             && self.ended_at.map_or(false, |t| t.elapsed() > Duration::from_secs(3))
@@ -1329,9 +1145,7 @@ impl Daemon {
     }
 
     fn shutdown(&mut self) {
-        self.patch_sup.kill();
         self.cap_sup.kill();
-        self.watch_sup.kill();
         if let Some(ch) = self.sup.child.as_mut() {
             let _ = ch.kill();
         }
@@ -1439,17 +1253,13 @@ fn main() -> ExitCode {
     }
     menu.append(&ep_sub).unwrap();
 
-    // Injection target submenu — focused-app vs always-capture
-    let cur_tgt = active_inject_target();
+    // Injection target: the capture editor is the only destination. Kept as
+    // a single disabled ✓ entry — an anchor for future point injectors
+    // (D-031/D-035), with nothing to choose today.
     let tgt_sub = Submenu::new("🎯  Injection target", true);
-    let mut inject_items: Vec<(MenuItem, String)> = Vec::new();
-    for (tgt, label) in [("auto", "Focused app (auto fallback)"),
-                         ("capture", "Capture editor (always)")] {
-        let mark = if tgt == cur_tgt { "✓ " } else { "  " };
-        let it = MenuItem::new(format!("{mark}{label}"), true, None);
-        inject_items.push((it.clone(), tgt.to_string()));
-        tgt_sub.append(&it).unwrap();
-    }
+    tgt_sub
+        .append(&MenuItem::new("✓ Capture editor (always)", false, None))
+        .unwrap();
     menu.append(&tgt_sub).unwrap();
 
     // About submenu — version + releases link (no update check yet)
@@ -1490,9 +1300,7 @@ fn main() -> ExitCode {
         bus,
         snap,
         sup,
-        patch_sup: Supervisor::new(),
         cap_sup: Supervisor::new(),
-        watch_sup: Supervisor::new(),
         args,
         tray,
         m_auto,
@@ -1504,19 +1312,15 @@ fn main() -> ExitCode {
         active,
         endpoint_ms: cur_ep,
         endpoint_items,
-        inject_target: cur_tgt,
-        inject_items,
         input_sub,
         sources: srcs,
         sources_next: Instant::now() + Duration::from_secs(4),
         m_releases,
         icon_key: ((0, 0, 0), String::new()),
         ready: pre_ready,
-        a11y: ensure_a11y(),
     };
     d.refresh_tray();
     d.status();
-    d.start_watcher();
 
     let mut quit = false;
     while !quit {
